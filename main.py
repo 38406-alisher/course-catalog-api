@@ -10,9 +10,11 @@ import services
 import counter
 import problem
 import services
+import auth
 from graphql_api import graphql_app
 from db import get_db
 from models import Course, Enrollment, Student
+from auth import CurrentUser
 from schemas import (
     CourseOut,
     CourseStats,
@@ -21,7 +23,10 @@ from schemas import (
     EnrollmentOut,
     StudentIn,
     StudentOut,
+    Token,
+    UserOut,
 )
+
 
 app = FastAPI(title="Course Catalog API")
 problem.install(app)
@@ -37,6 +42,7 @@ app.add_middleware(
 )
 
 SessionDep = Annotated[Session, Depends(get_db)]
+app.include_router(auth.router)
 app.include_router(graphql_app, prefix="/graphql")
 
 
@@ -48,6 +54,9 @@ def pagination(page: int = 1, page_size: int = 20):
 def read_root():
     return {"message": "Course Catalog API is running"}
 
+@app.get("/me", response_model=UserOut)
+def read_me(user: CurrentUser):
+    return user
 
 @app.get("/courses", response_model=list[CourseOut])
 def list_courses(
