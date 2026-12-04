@@ -327,3 +327,25 @@ Scenario: loading student `#2` profile and all 3 enrolled courses (`title`, `cre
    `DataLoader` caches loaded objects in memory for the lifetime of its instance. A global loader would serve stale data across different users and requests and leak memory, whereas a per-request loader deduplicates and batches queries within a single GraphQL execution tree and is garbage-collected immediately afterward.
 3. **When is REST still preferable over GraphQL in this project?**
    REST remains simpler and more efficient for standard HTTP caching (CDN/browser caching on `GET /courses` by URL), simple CRUD endpoints with fixed shapes, and binary/webhook integrations where a single query language and schema parser add unnecessary overhead.
+
+
+   ## Authentication & Access Control (Lab 9)
+
+### Access Matrix (REST)
+| Request | Anonymous | Student (id=1) | Admin |
+| :--- | :---: | :---: | :---: |
+| `GET /courses` | 200 | 200 | 200 |
+| `GET /me` | 401 | 200 | 200 |
+| `GET /enrollments` | 401 | 403 | 200 |
+| `POST /enrollments` (self) | 401 | 201 | - |
+| `POST /enrollments` (other) | 401 | 403 | 201 |
+| `POST /students` | 401 | 403 | 201 |
+
+### Security Threats & Mitigations
+| Threat | Mitigation in Project |
+| :--- | :--- |
+| **Credential brute-force / weak hashing** | Passwords hashed with **Argon2id** (`pwdlib`). |
+| **User enumeration via response time** | Constant-time login check using `DUMMY_HASH` when e-mail is not found (~59 ms vs ~59 ms). |
+| **Token forgery / algorithm confusion** | HS256 JWT verified with explicit `algorithms=["HS256"]`, `issuer`, and short `exp` (15 min). |
+| **BOLA / IDOR on enrollments & emails** | Owner check `can_access_student()` in REST (`POST /enrollments`) and GraphQL (`Student.email` via `IsSelfOrAdmin`, `enroll` mutation). |
+| **XSS token theft in frontend** | JWT stored in `httpOnly`, `Secure`, `SameSite=Lax` cookie via Next.js Server Actions; inaccessible to `document.cookie`. |

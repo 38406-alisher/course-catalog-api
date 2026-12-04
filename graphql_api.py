@@ -214,8 +214,12 @@ class Query:
 
 @strawberry.type
 class Mutation:
-    @strawberry.mutation
+    @strawberry.mutation(permission_classes=[IsAuthenticated])
     def enroll(self, info: Info, input: EnrollInput) -> EnrollPayload:
+        if not can_access_student(info.context.user, int(input.student_id)):
+            return EnrollPayload(
+                user_errors=[UserError(code="FORBIDDEN", message="You can enroll only yourself")]
+            )
         try:
             enrollment = services.enroll(
                 info.context.db, str(input.course_id), int(input.student_id)
