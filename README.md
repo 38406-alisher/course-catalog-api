@@ -349,3 +349,119 @@ Scenario: loading student `#2` profile and all 3 enrolled courses (`title`, `cre
 | **Token forgery / algorithm confusion** | HS256 JWT verified with explicit `algorithms=["HS256"]`, `issuer`, and short `exp` (15 min). |
 | **BOLA / IDOR on enrollments & emails** | Owner check `can_access_student()` in REST (`POST /enrollments`) and GraphQL (`Student.email` via `IsSelfOrAdmin`, `enroll` mutation). |
 | **XSS token theft in frontend** | JWT stored in `httpOnly`, `Secure`, `SameSite=Lax` cookie via Next.js Server Actions; inaccessible to `document.cookie`. |
+# course-catalog-api
+
+Backend of the course catalog: FastAPI, SQLAlchemy, PostgreSQL, Alembic migrations,
+GraphQL on Strawberry, and JWT login with roles (Labs 4–9, “Advanced Web Technologies”).
+
+## How to run
+
+You need Python 3.11 or newer and PostgreSQL 16 or newer.
+
+Once, as the `postgres` superuser, create the role and the database (adjust the port if PostgreSQL runs on `5432` instead of `5434`):
+
+```sql
+CREATE ROLE catalog_app LOGIN PASSWORD 'change-me';
+CREATE DATABASE course_catalog OWNER catalog_app;
+```
+
+Then, from the project folder:
+
+```bash
+python -m venv .venv
+# Windows PowerShell: .\.venv\Scripts\Activate.ps1
+# Linux/macOS: source .venv/bin/activate
+
+pip install -r requirements.txt
+
+# Copy .env.example to .env and generate a 32-byte hex SECRET_KEY:
+python -c "import secrets; print(secrets.token_hex(32))"
+
+alembic upgrade head
+psql -h 127.0.0.1 -p 5434 -U catalog_app -d course_catalog -v ON_ERROR_STOP=1 -f seed.sql
+python seed_users.py
+
+fastapi dev main.py
+```
+
+REST docs: http://localhost:8000/docs. GraphiQL: http://localhost:8000/graphql.
+
+Demo users (course passwords; a real project never publishes them):
+
+| E-mail | Role | Password |
+|--------|------|----------|
+| admin@example.com | admin | admin-demo-password |
+| aigerim@example.com | student (student 1) | aigerim-demo-pass |
+| daniyar@example.com | student (student 2) | daniyar-demo-pass |
+| asel@example.com | student (student 3) | asel-demo-password |
+
+`seed.sql` also clears `users`: after it, always run `python seed_users.py`.
+
+## Access matrix
+
+The codes come from `python try_access.py` (14 of 14 as expected). The “—” cell: the
+administrator has no student profile, so there is nobody to enroll “for yourself”.
+
+| Request | Anonymous | Student | Administrator |
+|---------|-----------|---------|---------------|
+| `GET /courses` | 200 | 200 | 200 |
+| `GET /me` | 401 | 200 | 200 |
+| `GET /enrollments` | 401 | 403 | 200 |
+| `POST /enrollments`, for yourself | 401 | 201 | — |
+| `POST /enrollments`, for another | 401 | 403 | 201 |
+
+## Open spots
+
+Found by `scan_routes.py` and `scan_graphql.py`; not closed in this lab.
+
+| Route or field | Verdict | How to close it |
+|----------------|---------|-----------------|
+| `GET /` | by design: service root info is public | no need to close it |
+| `GET /courses` | by design: the course catalog is open to everyone | no need to close it |
+| `GET /courses/{course_id}` | by design: course details are public | no need to close it |
+| `POST /courses/{course_id}/like` | a hole: an anonymous caller can inflate the like counter | require `CurrentUser` and allow one like per user |
+| `POST /students` | a hole: any anonymous caller can create student profiles | restrict with `AdminUser` |
+| `GET /stats/courses` | by design: aggregated public catalog statistics | no need to close it |
+| GraphQL `courses` | by design: public course catalog query | no need to close it |
+| GraphQL `course` | by design: public single-course query | no need to close it |
+| GraphQL `student` | a hole: any anonymous caller can look up student profiles by ID | require `IsAuthenticated` and protect private fields with `IsSelfOrAdmin` |
+| GraphQL `enrollments` | a hole: exposes enrollment records of all students to anyone | restrict root query with `IsAdmin` |
+| GraphQL `Course.enrollments` | a hole: leaks which students are enrolled in a course | restrict field with `IsAdmin` |
+| GraphQL `Student.enrollments` | a hole: any caller can inspect another student's enrollments | restrict field with `IsSelfOrAdmin` |
+| GraphQL `enroll` | a hole: bypasses REST `POST /enrollments` checks without authentication | require `IsAuthenticated` and verify `can_access_student()` |
+| GraphQL `likeCourse` | a hole: anonymous caller can increment course likes via GraphQL | require `IsAuthenticated` |
+
+## Threat table
+
+| Where | What can break | How it is covered | How I checked |
+|-------|----------------|-------------------|---------------|
+| The login form | User enumeration via error text or response timing; brute-force password guessing | Unified `401 Incorrect email or password` message and constant-time hash check with `DUMMY_HASH` in `auth.py` | `try_auth.py` (6/6) and Experiment 2 (`try_timing.py`: 57.4 ms vs 57.7 ms) |
+| Passwords and the key | Plaintext password leak from DB; weak or missing JWT signing key; `.env` committed to Git | Argon2id (`pwdlib` `PasswordHash.recommended()`) in `security.py`; `Field(min_length=32)` without default in `config.py`; `.env` in `.gitignore` | `check_users.py` (4/4), Experiment 1 (`ValidationError` on missing/short key), `git ls-files` |
+| Token and role | Forged, expired, or unsigned JWTs (`alg: none`, wrong `iss` or key); stale admin rights after demotion | Explicit `algorithms=["HS256"]`, `issuer`, `require=["exp", "sub", "iss"]` in `security.py`; fresh role lookup via `db.get(User, user_id)` on every request | Experiment 3 (`try_tokens.py` 9/9) and Experiment 4 (DB role `UPDATE` took effect immediately on existing token) |
+| Permissions on objects | BOLA/IDOR (enrolling other students, reading all enrollments or student e-mails via GraphQL) | `AdminUser` on `GET /enrollments`, `can_access_student()` on `POST /enrollments`, `IsAuthenticated`/`IsAdmin`/`IsSelfOrAdmin` on nullable `Student.email` | `try_access.py` (14/14), `try_graphql_access.py` (9/9), Experiments 5 & 6 |
+| Cookie and Next.js | XSS stealing JWT from `localStorage`; CSRF; bypassing `proxy.ts` with a fake cookie | `httpOnly`, `secure`, `sameSite="lax"`, `maxAge=900` cookie in `lib/session.ts`; two-tier check (`proxy.ts` + server-side `verifySession()` calling `GET /me`) | Browser DevTools check (`document.cookie === ""`) and Experiment 7 (`session=forged.token.value` redirected with 307) |
+| Logout and lifetime | Stolen JWT remains usable after clicking “Log out” until `exp` expires | Short 15-minute `exp` (`access_token_minutes = 15`); `deleteSession()` removes the browser cookie | Experiment 8 (`curl /me` with copied token still returned 200 after logout) |
+
+Deliberately not closed:
+
+- **Limiting login attempts:** Currently there is no rate limit, so an attacker can guess passwords at ~60–100 ms per request. In production, failed attempt counters should be stored in a shared store like Redis (not in-process memory, which fails across multiple server workers), keyed by client IP + e-mail—limiting by e-mail alone would let an attacker lock out legitimate users (DoS).
+- **The token after “Log out”:** Because stateless JWTs stay valid for up to 15 minutes after cookie deletion, I would add a `token_version` integer column to `users` and embed `"ver"` in the token payload; `POST /auth/logout-all` increments `token_version`, revoking active tokens immediately at the cost of checking `user.token_version == version` during the existing `db.get(User, user_id)` lookup.
+
+## Experiment log
+
+| No. | Experiment | What I saw | Cause | How I fixed it |
+|-----|------------|------------|-------|----------------|
+| 1 | no key, a short key; two hashes of one password | `ValidationError` (`Field required` / `at least 32 characters`); two Argon2id hashes of the same password differed (`h1 == h2` was `False`) and took ~90 ms | `Settings` enforces `min_length=32` without a default; Argon2id generates a fresh random salt and uses memory-hard parameters (`m=65536, t=3, p=4`) | Restored the 64-char `SECRET_KEY` in `.env` |
+| 2 | login time with and without `DUMMY_HASH` | With `DUMMY_HASH`: `unknown e-mail 57.4 ms`, `known e-mail 57.7 ms`; without `DUMMY_HASH`: unknown e-mail answered ~20x faster (~3 ms) | Returning `None` immediately when e-mail is not found skips Argon2id computation, leaking registered addresses via timing | Restored `DUMMY_HASH` verification in `authenticate()` via `git restore auth.py` |
+| 3 | nine forged tokens; signature check turned off | With signature check off (`verify_signature: False`), 6 of 8 forged tokens returned `200`, including `admin@example.com` via `alg: none` and edited payload | Disabling signature verification also bypassed `exp`, `iss`, and payload integrity checks | Restored full `jwt.decode()` verification in `security.py` via `git restore security.py` |
+| 4 | the role changes in the database, the token is the same | Changing `admin@example.com` role to `student` in PostgreSQL turned `GET /enrollments` from `200` into `403` immediately using the same token (and vice versa for Aigerim) | `get_optional_user()` loads the `User` row from PostgreSQL on every request instead of trusting claims in the JWT | Restored original roles in `users` (`admin` and `student`) |
+| 5 | the owner check in `POST /enrollments` removed | `try_access.py` reported `13 of 14` (`POST /enrollments, for another` returned `201` for student Aigerim, enrolling Daniyar) | Without `can_access_student()`, any authenticated student could pass any `studentId` in the request body (BOLA) | Deleted test enrollment and restored `main.py` via `git restore main.py` |
+| 6 | the path closed, not the field; the closed field not nullable | Part a: `student(2).email` and `enrollments → student.email` leaked all e-mails (`7 of 9`). Part b: non-nullable `email: str` nulled the entire `student` object and `enrollments` list | GraphQL allows reaching `Student` from multiple root fields; in GraphQL, an error on a non-null field bubbles up and nulls the nearest nullable parent | Kept `permission_classes=[IsSelfOrAdmin]` on `StudentType.email` with nullable type `str | None` |
+| 7 | a forged cookie; protection only in `proxy.ts` | With `Cookie: session=forged.token.value`, `proxy.ts` passed the request to `AccountPage`, where `verifySession()` called `GET /me` (`401`) and redirected (`307`); removing `verifySession()` returned `200` with secret content | `proxy.ts` only checks cookie presence (`request.cookies.has("session")`) without validating the JWT signature | Restored `verifySession()` in `src/app/account/page.tsx` |
+| 8 | the token after “Log out” | After clicking “Log out”, the `session` cookie disappeared from DevTools, but `curl /me` with the copied `Bearer` token still returned `200` | JWT verification is stateless; clearing the browser cookie does not invalidate the signed token before its `exp` timestamp | Documented the 15-minute window and `token_version` revocation strategy |
+
+## Decisions
+
+- **Reading the user's role from the database on every request:** We pay the cost of one primary-key lookup (`SELECT` by `users.id`, adding 1 SQL query per authenticated request as seen in `try_n_plus_1.py`), and in return we get instant privilege revocation when an administrator is demoted or a user is deleted, without waiting 15 minutes for the JWT to expire.
+- **Nullable GraphQL field with field-level permissions (`Student.email: str | None`):** Attaching `IsSelfOrAdmin` directly to `StudentType.email` protects the field regardless of whether the client reaches it via `students`, `student(id)`, or `enrollments → student`. Making it nullable (`str | None`) ensures that an access denial only sets `email` to `null` and records a field error instead of wiping out the allowed `name` field or the entire `enrollments` list.
+- **Why `proxy.ts` alone is not enough and `verifySession()` lives in the DAL:** `proxy.ts` only performs an optimistic check that a `session` cookie exists so unauthenticated visitors are redirected before rendering, which is trivially bypassed with a forged cookie. Placing `verifySession()` in `src/lib/dal.ts` right next to server data fetching guarantees that the token's cryptographic signature, expiration, and active user record are verified against `/me` before any protected page renders.
