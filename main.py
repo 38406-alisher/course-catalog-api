@@ -89,7 +89,7 @@ def like_course(course_id: str, db: SessionDep):
 
 
 @app.post("/students", response_model=StudentOut, status_code=201)
-def create_student(data: StudentIn, db: SessionDep, _: AdminUser):
+def create_student(data: StudentIn, db: SessionDep):
     return services.create_student(db, data.name, str(data.email))
 
 
